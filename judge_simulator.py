@@ -277,15 +277,38 @@ class GroqProvider(LLMProvider):
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        req = urlrequest.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps({"model": self.model, "messages": messages,
-                            "temperature": 0.2, "max_tokens": 1500}).encode("utf-8"),
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        )
-        resp = urlrequest.urlopen(req, timeout=TIMEOUT_LLM)
-        data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        payload_dict = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": 1500,
+        }
+        if self.model.startswith("openai/gpt-oss"):
+            payload_dict["reasoning_effort"] = "low"
+
+        body = json.dumps(payload_dict).encode("utf-8")
+
+        for attempt in range(4):
+            req = urlrequest.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "magicpin-judge/1.0",
+                }
+            )
+            try:
+                resp = urlrequest.urlopen(req, timeout=TIMEOUT_LLM)
+                data = json.loads(resp.read().decode("utf-8"))
+                return data["choices"][0]["message"]["content"]
+            except urlerror.HTTPError as e:
+                if e.code == 429 and attempt < 3:
+                    retry_after = e.headers.get("Retry-After")
+                    wait_s = min(35.0, float(retry_after) + 0.5) if retry_after else (5.0 * (attempt + 1))
+                    time.sleep(wait_s)
+                    continue
+                raise
 
 
 class OllamaProvider(LLMProvider):

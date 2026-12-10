@@ -39,7 +39,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 
 START_TIME = time.time()
 MAX_ACTIONS_PER_TICK = 20
-_EXECUTOR = ThreadPoolExecutor(max_workers=12)
+_EXECUTOR = ThreadPoolExecutor(max_workers=3)
 
 app = FastAPI(
     title="Vera AI — magicpin Merchant & Customer Growth Assistant",

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Optional
 
 import httpx
@@ -56,7 +57,7 @@ def get_active_provider_config() -> dict[str, Any]:
             [
                 "openai/gpt-oss-120b",
                 "openai/gpt-oss-20b",
-                "qwen/qwen3-32b",
+                "qwen/qwen3.8-27b",
             ],
         )
         return {
@@ -155,6 +156,14 @@ def extract_json_dict(raw_text: str) -> Optional[dict[str, Any]]:
     return None
 
 
+_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _is_model_cooled_down(model: str) -> bool:
+    until = _COOLDOWN_UNTIL.get(model, 0.0)
+    return time.time() < until
+
+
 def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -> Optional[dict[str, Any]]:
     """
     Synchronous deterministic (temperature=0) LLM call returning a parsed JSON dict.
@@ -168,6 +177,8 @@ def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -
 
     with httpx.Client(timeout=LLM_TIMEOUT) as client:
         for model in cfg.get("models", []):
+            if _is_model_cooled_down(model):
+                continue
             try:
                 if provider in {"groq", "openai", "deepseek", "openrouter"}:
                     headers = {
@@ -177,6 +188,7 @@ def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -
                     }
                     if provider == "openrouter":
                         headers["HTTP-Referer"] = "https://magicpin.com"
+                    effective_max_tokens = max(max_tokens, 1100) if model.startswith("openai/gpt-oss") else max_tokens
                     payload: dict[str, Any] = {
                         "model": model,
                         "messages": [
@@ -184,10 +196,24 @@ def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -
                             {"role": "user", "content": user_prompt},
                         ],
                         "temperature": 0.0,
-                        "max_tokens": max_tokens,
+                        "max_tokens": effective_max_tokens,
                         "response_format": {"type": "json_object"},
                     }
+                    if model.startswith("openai/gpt-oss"):
+                        payload["reasoning_effort"] = "low"
+
                     resp = client.post(cfg["base_url"], headers=headers, json=payload)
+                    if resp.status_code == 429:
+                        err_text = resp.text.lower()
+                        if "tokens per day" in err_text or "tpd" in err_text:
+                            _COOLDOWN_UNTIL[model] = time.time() + 300.0
+                            logger.warning("Model %s hit daily token limit; failing over.", model)
+                            continue
+                        retry_after = resp.headers.get("retry-after")
+                        wait_s = float(retry_after) if retry_after else 1.5
+                        if wait_s <= 3.0:
+                            time.sleep(wait_s + 0.2)
+                            resp = client.post(cfg["base_url"], headers=headers, json=payload)
                     if resp.status_code >= 400 and "response_format" in payload:
                         # Retry once without response_format if model doesn't support json_object mode
                         payload.pop("response_format", None)
