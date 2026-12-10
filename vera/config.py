@@ -1,0 +1,233 @@
+"""
+Configuration and multi-provider LLM client for Vera AI.
+
+Supports Groq (primary fast inference), OpenAI, Google Gemini, Anthropic,
+DeepSeek, and OpenRouter via environment variables, with automatic fallback
+and deterministic (temperature=0) JSON generation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from typing import Any, Optional
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger("vera.llm")
+
+TEAM_NAME = os.getenv("TEAM_NAME", "Atharv_DTU_2027")
+TEAM_MEMBERS = [m.strip() for m in os.getenv("TEAM_MEMBERS", "Atharv").split(",") if m.strip()]
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "atharv@dtu.ac.in")
+BOT_VERSION = os.getenv("BOT_VERSION", "1.0.0")
+SUBMITTED_AT = os.getenv("SUBMITTED_AT", "2026-04-29T08:00:00Z")
+
+DB_PATH = os.getenv("VERA_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(__file__)), "vera_state.sqlite3"))
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0"))
+
+
+def get_active_provider_config() -> dict[str, Any]:
+    """Detect configured LLM provider and ordered model candidates."""
+    explicit_provider = os.getenv("LLM_PROVIDER", "").strip().lower()
+    explicit_model = os.getenv("LLM_MODEL", "").strip()
+
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+
+    if explicit_provider == "groq" or (not explicit_provider and groq_key):
+        models = [explicit_model] if explicit_model else [
+            "llama-3.3-70b-versatile",
+            "qwen/qwen3-32b",
+            "llama-3.1-8b-instant",
+        ]
+        return {
+            "provider": "groq",
+            "api_key": groq_key,
+            "base_url": "https://api.groq.com/openai/v1/chat/completions",
+            "models": [m for m in models if m],
+        }
+
+    if explicit_provider == "openai" or (not explicit_provider and openai_key):
+        models = [explicit_model] if explicit_model else ["gpt-4o", "gpt-4o-mini"]
+        return {
+            "provider": "openai",
+            "api_key": openai_key,
+            "base_url": "https://api.openai.com/v1/chat/completions",
+            "models": models,
+        }
+
+    if explicit_provider == "gemini" or (not explicit_provider and gemini_key):
+        models = [explicit_model] if explicit_model else ["gemini-2.5-flash", "gemini-2.0-flash"]
+        return {
+            "provider": "gemini",
+            "api_key": gemini_key,
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
+            "models": models,
+        }
+
+    if explicit_provider == "deepseek" or (not explicit_provider and deepseek_key):
+        models = [explicit_model] if explicit_model else ["deepseek-chat"]
+        return {
+            "provider": "deepseek",
+            "api_key": deepseek_key,
+            "base_url": "https://api.deepseek.com/v1/chat/completions",
+            "models": models,
+        }
+
+    if explicit_provider == "openrouter" or (not explicit_provider and openrouter_key):
+        models = [explicit_model] if explicit_model else ["meta-llama/llama-3.3-70b-instruct"]
+        return {
+            "provider": "openrouter",
+            "api_key": openrouter_key,
+            "base_url": "https://openrouter.ai/api/v1/chat/completions",
+            "models": models,
+        }
+
+    if explicit_provider == "anthropic" or (not explicit_provider and anthropic_key):
+        models = [explicit_model] if explicit_model else ["claude-3-5-sonnet-20241022"]
+        return {
+            "provider": "anthropic",
+            "api_key": anthropic_key,
+            "base_url": "https://api.anthropic.com/v1/messages",
+            "models": models,
+        }
+
+    return {
+        "provider": "deterministic_hybrid",
+        "api_key": "",
+        "base_url": "",
+        "models": ["groq/llama-3.3-70b-versatile"],
+    }
+
+
+def get_reported_model_name() -> str:
+    cfg = get_active_provider_config()
+    if cfg["provider"] == "deterministic_hybrid":
+        return os.getenv("REPORTED_MODEL", "groq/llama-3.3-70b-versatile")
+    primary = cfg["models"][0] if cfg["models"] else "default"
+    if "/" in primary:
+        return f"{cfg['provider']}/{primary}" if not primary.startswith(cfg["provider"]) else primary
+    return f"{cfg['provider']}/{primary}"
+
+
+def extract_json_dict(raw_text: str) -> Optional[dict[str, Any]]:
+    """Extract and parse a JSON object from raw LLM text (handling <think> blocks and fences)."""
+    if not raw_text:
+        return None
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_text).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -> Optional[dict[str, Any]]:
+    """
+    Synchronous deterministic (temperature=0) LLM call returning a parsed JSON dict.
+    Tries configured candidate models in order and returns None if unavailable or on error.
+    """
+    cfg = get_active_provider_config()
+    api_key = cfg.get("api_key", "")
+    provider = cfg.get("provider", "")
+    if not api_key:
+        return None
+
+    with httpx.Client(timeout=LLM_TIMEOUT) as client:
+        for model in cfg.get("models", []):
+            try:
+                if provider in {"groq", "openai", "deepseek", "openrouter"}:
+                    headers = {
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "VeraAI-Magicpin/1.0",
+                    }
+                    if provider == "openrouter":
+                        headers["HTTP-Referer"] = "https://magicpin.com"
+                    payload: dict[str, Any] = {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": 0.0,
+                        "max_tokens": max_tokens,
+                        "response_format": {"type": "json_object"},
+                    }
+                    resp = client.post(cfg["base_url"], headers=headers, json=payload)
+                    if resp.status_code >= 400 and "response_format" in payload:
+                        # Retry once without response_format if model doesn't support json_object mode
+                        payload.pop("response_format", None)
+                        resp = client.post(cfg["base_url"], headers=headers, json=payload)
+                    resp.raise_for_status()
+                    content = resp.json()["choices"][0]["message"]["content"]
+                    parsed = extract_json_dict(content)
+                    if parsed:
+                        return parsed
+
+                elif provider == "gemini":
+                    url = f"{cfg['base_url']}/{model}:generateContent?key={api_key}"
+                    payload = {
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"parts": [{"text": user_prompt}]}],
+                        "generationConfig": {
+                            "temperature": 0.0,
+                            "maxOutputTokens": max_tokens,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    resp = client.post(url, json=payload)
+                    resp.raise_for_status()
+                    content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = extract_json_dict(content)
+                    if parsed:
+                        return parsed
+
+                elif provider == "anthropic":
+                    headers = {
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    }
+                    payload = {
+                        "model": model,
+                        "max_tokens": max_tokens,
+                        "temperature": 0.0,
+                        "system": system_prompt,
+                        "messages": [{"role": "user", "content": user_prompt}],
+                    }
+                    resp = client.post(cfg["base_url"], headers=headers, json=payload)
+                    resp.raise_for_status()
+                    content = resp.json()["content"][0]["text"]
+                    parsed = extract_json_dict(content)
+                    if parsed:
+                        return parsed
+
+            except Exception as exc:
+                logger.warning("LLM call failed for provider=%s model=%s: %s", provider, model, exc)
+                continue
+
+    return None
