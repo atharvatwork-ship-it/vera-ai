@@ -175,10 +175,43 @@ async def push_context(body: ContextPushRequest) -> JSONResponse:
     )
 
 
-def _select_ranked_triggers(available_trigger_ids: list[str]) -> list[tuple[str, dict[str, Any]]]:
+from datetime import datetime, timezone
+
+
+def _parse_iso_utc(ts: Optional[str]) -> Optional[datetime]:
+    if not ts or not isinstance(ts, str):
+        return None
+    cleaned = ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_trigger_expired(trg: dict[str, Any], tick_now: Optional[str]) -> bool:
+    """Compare trigger's expires_at against simulated `now` timestamp."""
+    now_dt = _parse_iso_utc(tick_now)
+    if now_dt is None:
+        return False
+    inner = trg.get("payload") if isinstance(trg.get("payload"), dict) else {}
+    exp_raw = trg.get("expires_at") or inner.get("expires_at")
+    exp_dt = _parse_iso_utc(exp_raw)
+    if exp_dt is None:
+        return False
+    return exp_dt <= now_dt
+
+
+def _select_ranked_triggers(
+    available_trigger_ids: list[str], tick_now: Optional[str] = None
+) -> list[tuple[str, dict[str, Any]]]:
     """
-    Rank available triggers by urgency (descending) and select at most one action
-    per (merchant_id, customer_id) target per tick, capped at 20 actions/tick.
+    Rank available triggers by urgency (descending), drop expired triggers (expires_at <= now),
+    and select at most one action per (merchant_id, customer_id) target per tick (<= 20/tick).
     """
     candidates: list[tuple[str, dict[str, Any], int]] = []
     seen_tids: set[str] = set()
@@ -193,6 +226,8 @@ def _select_ranked_triggers(available_trigger_ids: list[str]) -> list[tuple[str,
         t_payload = dict(t_rec["payload"])
         if "id" not in t_payload:
             t_payload["id"] = tid
+        if _is_trigger_expired(t_payload, tick_now):
+            continue
         urgency = int(t_payload.get("urgency", 1) or 1)
         candidates.append((tid, t_payload, urgency))
 
@@ -320,7 +355,7 @@ def _compose_single_tick_action(tid: str, trg: dict[str, Any], tick_now: Optiona
 @app.post("/v1/tick")
 @app.post("/v1/tick/")
 async def tick(body: TickRequest) -> dict[str, Any]:
-    selected = _select_ranked_triggers(body.available_triggers or [])
+    selected = _select_ranked_triggers(body.available_triggers or [], tick_now=body.now)
     if not selected:
         return {"actions": []}
 

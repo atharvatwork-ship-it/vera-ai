@@ -39,8 +39,8 @@ LLM_API_KEY = (
     or ""
 )
 
-# Model to use (leave empty for default, or specify like "llama-3.3-70b-versatile", "gpt-4o", etc.)
-LLM_MODEL = _os.getenv("JUDGE_LLM_MODEL", "llama-3.3-70b-versatile" if LLM_PROVIDER == "groq" else "")
+# Model to use (leave empty for default, or specify like "openai/gpt-oss-120b", "gpt-4o", etc.)
+LLM_MODEL = _os.getenv("JUDGE_LLM_MODEL", "openai/gpt-oss-120b" if LLM_PROVIDER == "groq" else "")
 
 # For Ollama only: local server URL
 OLLAMA_URL = _os.getenv("OLLAMA_URL", "http://localhost:11434")
@@ -432,8 +432,9 @@ class BotClient:
         })
 
     def tick(self, triggers):
+        sim_now = _os.getenv("JUDGE_SIMULATED_NOW", "2026-04-26T10:30:00Z")
         return self._request("POST", "/v1/tick", 15, {
-            "now": datetime.utcnow().isoformat() + "Z", "available_triggers": triggers
+            "now": sim_now, "available_triggers": triggers
         })
 
     def reply(self, conv_id, merchant_id, message, turn):

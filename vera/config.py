@@ -31,6 +31,13 @@ DB_PATH = os.getenv("VERA_DB_PATH", os.path.join(os.path.dirname(os.path.dirname
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0"))
 
 
+def _ordered_models(explicit_model: str, defaults: list[str]) -> list[str]:
+    """Place explicit_model first while keeping backup models intact for failover."""
+    if not explicit_model:
+        return list(defaults)
+    return [explicit_model] + [m for m in defaults if m != explicit_model]
+
+
 def get_active_provider_config() -> dict[str, Any]:
     """Detect configured LLM provider and ordered model candidates."""
     explicit_provider = os.getenv("LLM_PROVIDER", "").strip().lower()
@@ -44,12 +51,14 @@ def get_active_provider_config() -> dict[str, Any]:
     anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
 
     if explicit_provider == "groq" or (not explicit_provider and groq_key):
-        models = [explicit_model] if explicit_model else [
-            "llama-3.3-70b-versatile",
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-            "qwen/qwen3-32b",
-            "llama-3.1-8b-instant",
-        ]
+        models = _ordered_models(
+            explicit_model,
+            [
+                "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b",
+                "qwen/qwen3-32b",
+            ],
+        )
         return {
             "provider": "groq",
             "api_key": groq_key,
@@ -58,7 +67,7 @@ def get_active_provider_config() -> dict[str, Any]:
         }
 
     if explicit_provider == "openai" or (not explicit_provider and openai_key):
-        models = [explicit_model] if explicit_model else ["gpt-4o", "gpt-4o-mini"]
+        models = _ordered_models(explicit_model, ["gpt-4o", "gpt-4o-mini"])
         return {
             "provider": "openai",
             "api_key": openai_key,
@@ -67,7 +76,7 @@ def get_active_provider_config() -> dict[str, Any]:
         }
 
     if explicit_provider == "gemini" or (not explicit_provider and gemini_key):
-        models = [explicit_model] if explicit_model else ["gemini-2.5-flash", "gemini-2.0-flash"]
+        models = _ordered_models(explicit_model, ["gemini-2.5-flash", "gemini-2.0-flash"])
         return {
             "provider": "gemini",
             "api_key": gemini_key,
@@ -76,7 +85,7 @@ def get_active_provider_config() -> dict[str, Any]:
         }
 
     if explicit_provider == "deepseek" or (not explicit_provider and deepseek_key):
-        models = [explicit_model] if explicit_model else ["deepseek-chat"]
+        models = _ordered_models(explicit_model, ["deepseek-chat"])
         return {
             "provider": "deepseek",
             "api_key": deepseek_key,
@@ -85,7 +94,7 @@ def get_active_provider_config() -> dict[str, Any]:
         }
 
     if explicit_provider == "openrouter" or (not explicit_provider and openrouter_key):
-        models = [explicit_model] if explicit_model else ["meta-llama/llama-3.3-70b-instruct"]
+        models = _ordered_models(explicit_model, ["openai/gpt-oss-120b"])
         return {
             "provider": "openrouter",
             "api_key": openrouter_key,
@@ -94,7 +103,7 @@ def get_active_provider_config() -> dict[str, Any]:
         }
 
     if explicit_provider == "anthropic" or (not explicit_provider and anthropic_key):
-        models = [explicit_model] if explicit_model else ["claude-3-5-sonnet-20241022"]
+        models = _ordered_models(explicit_model, ["claude-3-5-sonnet-20241022"])
         return {
             "provider": "anthropic",
             "api_key": anthropic_key,
@@ -106,17 +115,17 @@ def get_active_provider_config() -> dict[str, Any]:
         "provider": "deterministic_hybrid",
         "api_key": "",
         "base_url": "",
-        "models": ["groq/llama-3.3-70b-versatile"],
+        "models": ["openai/gpt-oss-120b"],
     }
 
 
 def get_reported_model_name() -> str:
     cfg = get_active_provider_config()
     if cfg["provider"] == "deterministic_hybrid":
-        return os.getenv("REPORTED_MODEL", "groq/llama-3.3-70b-versatile")
-    primary = cfg["models"][0] if cfg["models"] else "default"
-    if "/" in primary:
-        return f"{cfg['provider']}/{primary}" if not primary.startswith(cfg["provider"]) else primary
+        return os.getenv("REPORTED_MODEL", "groq/openai/gpt-oss-120b")
+    primary = cfg["models"][0] if cfg["models"] else "openai/gpt-oss-120b"
+    if primary.startswith(f"{cfg['provider']}/"):
+        return primary
     return f"{cfg['provider']}/{primary}"
 
 

@@ -2,7 +2,7 @@
 
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)
-![LLM](https://img.shields.io/badge/Groq-llama--3.3--70b--versatile-F55036)
+![LLM](https://img.shields.io/badge/Groq-openai%2Fgpt--oss--120b-F55036)
 ![Determinism](https://img.shields.io/badge/Temperature-0.0%20Deterministic-success)
 ![Tests](https://img.shields.io/badge/Judge%20Simulator%20%26%20Pytest-100%25%20Passing-brightgreen)
 
@@ -93,7 +93,7 @@ Instead of brittle template filling or hallucination-prone vector search, every 
 ## 💻 Tech Stack & Repository Layout
 
 - **Framework**: FastAPI + Uvicorn + Pydantic v2
-- **LLM Orchestration**: Groq (`llama-3.3-70b-versatile` at `temperature=0.0`) with multi-provider support (`Gemini`, `OpenAI`, `DeepSeek`, `OpenRouter`, `Anthropic`) + deterministic grounded fallback
+- **LLM Orchestration**: Groq (`openai/gpt-oss-120b` at `temperature=0.0` with failover chain) + multi-provider support (`Gemini`, `OpenAI`, `DeepSeek`, `OpenRouter`, `Anthropic`) + truthful context-grounded fallback
 - **Persistence**: Thread-safe In-Memory Cache + SQLite (`WAL` mode)
 - **Deployment**: Railway / Render / Docker ready (`railway.json`, `Procfile`, `Dockerfile`, `render.yaml`)
 

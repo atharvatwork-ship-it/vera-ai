@@ -276,3 +276,140 @@ def test_suppression_dedup_adaptive_injection_and_400_validation(client: TestCli
     t4 = client.post("/v1/tick", json={"now": "2026-04-26T10:50:00Z", "available_triggers": ["trg_001_research_digest_dentists"]})
     assert len(t4.json()["actions"]) == 1
 
+
+def test_model_config_and_llm_only_cache(monkeypatch):
+    import vera.composer as comp_mod
+    from vera.config import get_active_provider_config
+
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy_test_key")
+
+    cfg = get_active_provider_config()
+    assert cfg["models"][0] == "openai/gpt-oss-120b"
+    assert len(cfg["models"]) >= 2  # Backup list preserved even when LLM_MODEL is set
+    assert "llama-3.3-70b-versatile" not in cfg["models"]
+    assert "meta-llama/llama-4-scout-17b-16e-instruct" not in cfg["models"]
+
+    # Verify fallback outputs are NEVER cached in _COMPOSE_CACHE
+    comp_mod.clear_compose_cache()
+    monkeypatch.setattr(comp_mod, "call_llm_json", lambda *a, **kw: None)
+    cat = {"slug": "salons", "voice": {"tone": "warm"}}
+    merch = {"merchant_id": "m_cache_1", "identity": {"name": "Glow Salon", "owner_first_name": "Renu", "locality": "Baner"}}
+    trg = {"id": "trg_cache_1", "kind": "perf_dip", "merchant_id": "m_cache_1", "suppression_key": "dip:m_cache_1"}
+
+    res_fallback = comp_mod.compose(cat, merch, trg)
+    assert len(comp_mod._COMPOSE_CACHE) == 0  # Fallback was NOT cached
+
+    # Once LLM recovers, next call invokes LLM and caches the real LLM result
+    monkeypatch.setattr(
+        comp_mod,
+        "call_llm_json",
+        lambda *a, **kw: {
+            "body": "Renu, Glow Salon in Baner had a dip this week — shall I publish a fresh Haircut @ ₹99 update today?",
+            "cta": "binary_yes_no",
+            "rationale": "Recovered LLM call",
+        },
+    )
+    res_llm = comp_mod.compose(cat, merch, trg)
+    assert "Haircut @ ₹99" in res_llm["body"]
+    assert res_llm["body"] != res_fallback["body"]
+    assert len(comp_mod._COMPOSE_CACHE) == 1
+
+
+def test_reply_deferral_tomorrow_booking_and_rebook(client: TestClient):
+    merch = {"merchant_id": "m_rep_1", "category_slug": "dentists", "identity": {"name": "Smile Clinic", "locality": "Saket"}}
+    client.post("/v1/context", json={"scope": "merchant", "context_id": "m_rep_1", "version": 1, "payload": merch})
+
+    # 1. "yes but not now" / "abhi nahi" MUST wait, NOT confirm booking
+    r_not_now = client.post("/v1/reply", json={
+        "conversation_id": "conv_r1", "merchant_id": "m_rep_1",
+        "from_role": "customer", "message": "yes but not now", "turn_number": 2,
+    })
+    assert r_not_now.json()["action"] == "wait"
+
+    r_abhi_nahi = client.post("/v1/reply", json={
+        "conversation_id": "conv_r2", "merchant_id": "m_rep_1",
+        "from_role": "merchant", "message": "haan, par abhi nahi", "turn_number": 2,
+    })
+    assert r_abhi_nahi.json()["action"] == "wait"
+
+    # 2. "Yes, book me for tomorrow 6pm" MUST confirm (send), NOT wait
+    r_tmrw = client.post("/v1/reply", json={
+        "conversation_id": "conv_r3", "merchant_id": "m_rep_1",
+        "from_role": "customer", "message": "Yes, book me for tomorrow 6pm", "turn_number": 2,
+    })
+    assert r_tmrw.json()["action"] == "send"
+    assert "confirmed" in r_tmrw.json()["body"].lower()
+
+    # 3. "cancel and rebook" MUST keep chat open (send) and NOT opt-out the merchant/customer
+    r_rebook = client.post("/v1/reply", json={
+        "conversation_id": "conv_r4", "merchant_id": "m_rep_1",
+        "from_role": "customer", "message": "cancel and rebook", "turn_number": 2,
+    })
+    assert r_rebook.json()["action"] == "send"
+
+    # Verify merchant/customer was NOT opted out after "cancel and rebook"
+    trg = {"id": "trg_rep_1", "kind": "perf_dip", "merchant_id": "m_rep_1", "expires_at": "2026-06-01T00:00:00Z"}
+    client.post("/v1/context", json={"scope": "trigger", "context_id": "trg_rep_1", "version": 1, "payload": trg})
+    t_after = client.post("/v1/tick", json={"now": "2026-04-26T10:35:00Z", "available_triggers": ["trg_rep_1"]})
+    assert len(t_after.json()["actions"]) == 1
+
+
+def test_no_fabricated_facts_and_dynamic_category_values():
+    # 1. 0.5% CTR vs 4.5% peer avg must NEVER claim "beats" or "above"
+    cat_gym = {
+        "slug": "gyms",
+        "peer_stats": {"avg_ctr": 0.045},
+        "seasonal_beats": [{"month_range": "Nov-Dec", "note": "winter marathon training demand rises 40%"}],
+    }
+    merch_low_ctr = {
+        "merchant_id": "m_low_ctr",
+        "category_slug": "gyms",
+        "identity": {"name": "Iron Gym", "owner_first_name": "Karan", "locality": "Powai"},
+        "performance": {"views": 900, "ctr": 0.005, "delta_7d": {"views_pct": -0.20}},
+    }
+    trg_seasonal = {"id": "trg_s1", "kind": "seasonal_perf_dip", "merchant_id": "m_low_ctr", "payload": {"metric": "views", "delta_pct": -0.20}}
+    out_gym = compose(cat_gym, merch_low_ctr, trg_seasonal)
+    body_gym = out_gym["body"].lower()
+    assert "beats" not in body_gym
+    assert "above 4.5%" not in body_gym
+    assert "below 4.5% peer avg" in body_gym
+    assert "apr-jun" not in body_gym  # No hardcoded Apr-Jun lull
+    assert "winter marathon" in body_gym  # Dynamically pulled from CategoryContext
+
+    # 2. Supply alert with empty batches & no category digest source must NOT produce "()" or "CDSCO alert Apr 2026"
+    cat_pharma_empty = {"slug": "pharmacies", "digest": []}
+    merch_pharma = {"merchant_id": "m_p1", "identity": {"name": "Care Medicos", "owner_first_name": "Anil", "locality": "Aundh"}}
+    trg_supply = {"id": "trg_sup_empty", "kind": "supply_alert", "merchant_id": "m_p1", "payload": {"molecule": "metformin"}}
+    out_sup = compose(cat_pharma_empty, merch_pharma, trg_supply)
+    assert "()" not in out_sup["body"]
+    assert "CDSCO" not in out_sup["body"]
+
+    # 3. Active planning intent must NOT invent "10% bundle value"
+    trg_plan = {"id": "trg_plan_1", "kind": "active_planning_intent", "merchant_id": "m_p1", "payload": {"intent_topic": "diabetic_care_pack"}}
+    out_plan = compose(cat_pharma_empty, merch_pharma, trg_plan)
+    assert "10% bundle" not in out_plan["body"].lower()
+
+
+def test_expired_trigger_skipped(client: TestClient):
+    merch = {"merchant_id": "m_exp_1", "category_slug": "salons", "identity": {"name": "Studio Cuts", "locality": "Adyar"}}
+    trg_expired = {
+        "id": "trg_exp_1", "kind": "perf_dip", "merchant_id": "m_exp_1",
+        "expires_at": "2026-04-25T23:59:59Z",
+    }
+    trg_active = {
+        "id": "trg_act_1", "kind": "perf_dip", "merchant_id": "m_exp_1",
+        "expires_at": "2026-04-27T00:00:00Z",
+    }
+    client.post("/v1/context", json={"scope": "merchant", "context_id": "m_exp_1", "version": 1, "payload": merch})
+    client.post("/v1/context", json={"scope": "trigger", "context_id": "trg_exp_1", "version": 1, "payload": trg_expired})
+    client.post("/v1/context", json={"scope": "trigger", "context_id": "trg_act_1", "version": 1, "payload": trg_active})
+
+    r_exp = client.post("/v1/tick", json={"now": "2026-04-26T10:00:00Z", "available_triggers": ["trg_exp_1"]})
+    assert r_exp.json()["actions"] == []
+
+    r_act = client.post("/v1/tick", json={"now": "2026-04-26T10:00:00Z", "available_triggers": ["trg_act_1"]})
+    assert len(r_act.json()["actions"]) == 1
+
+

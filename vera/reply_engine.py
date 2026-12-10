@@ -1,33 +1,22 @@
 """
 Stateful Multi-Turn Conversation Handler (`respond` & `/v1/reply` engine).
 
-Engineered specifically to excel on magicpin's Phase 2 replies, Phase 4 Top-10 Replays,
-and `judge_simulator.py`:
-1. Auto-Reply Hell Detection:
-   - Detects WhatsApp Business canned auto-replies in English, Hindi, and Hinglish
-     (e.g., "Thank you for contacting...", "team will respond shortly", "automated assistant",
-     "bahut-bahut shukriya... hamari team tak pahuncha").
-   - Also detects verbatim repeated messages across consecutive turns or low-signal 1-word
-     non-committal echoes on turn >= 2.
-   - Exits cleanly (`action: "end"`) immediately when canned auto-reply is confirmed so zero
-     turns are wasted (passes `judge_simulator.py` `_auto_reply` on Turn 1 AND Phase 4 replay).
-2. Hostile / Opt-Out Handling:
-   - Detects opt-out/hostile signals ("stop", "not interested", "spam", "useless", "remove me",
-     "bothering me", "don't message") -> returns `action: "end"` immediately and suppresses
-     future triggers for that merchant/customer.
-3. Explicit Intent Transition (Zero Re-Qualifying!):
-   - When merchant/customer commits ("ok let's do it", "whats next", "yes send", "go ahead",
-     "confirm", "book me", "mujhe judna hai"), IMMEDIATELY switches to ACTION execution mode:
-     delivers the concrete drafted artifact / confirmation with action keywords ("Sending",
-     "Draft", "Here", "Confirm", "Proceed") and NEVER asks qualifying questions ("would you",
-     "do you", "what if", "how about", "can you tell").
-4. Out-of-Scope Curveball Redirect:
-   - Politely declines unrelated asks (GST filing, income tax, personal loans, legal disputes)
-     in one crisp sentence and redirects straight back to the active trigger's growth action.
-5. Doubt / Deferral / Clarification:
-   - Explicit "later / busy / call tomorrow" -> `action: "wait"` with `wait_seconds`.
-   - Data skepticism or genuine question -> contextual grounded answer (via LLM or context facts)
-     or respectful `wait` when appropriate.
+Routing Precedence:
+1. Reschedule / Rebook / Slot Change ("cancel and rebook", "reschedule to Friday")
+   -> Keeps thread open (`action: "send"`), zero opt-out, helps pick new slot.
+2. Single-Booking Cancel ("cancel my appointment")
+   -> Acknowledges slot cancellation politely without permanently opting out the user.
+3. Hostile / Explicit Opt-Out ("stop", "not interested", "spam", "remove me")
+   -> `action: "end"` + marks opt-out suppression.
+4. Canned WhatsApp Business Auto-Reply / Verbatim Automated Repeat
+   -> `action: "end"` immediately so zero turns are burned.
+5. Out-of-Scope Curveball ("help me with GST filing", loans, legal)
+   -> Politely declines out-of-scope ask and redirects back to the active growth thread.
+6. Deferral / Hesitation ("yes but not now", "abhi nahi", "later", "message me tomorrow")
+   -> Checked BEFORE commitment so "yes but not now" returns `action: "wait"` (never confirms).
+7. Explicit Commitment / Intent Transition ("Ok lets do it", "Yes, book me for tomorrow 6pm")
+   -> Immediate ACTION execution mode (`action: "send"`), strictly zero qualifying questions.
+8. Skepticism / Clarifying Question / Ambiguous Turn -> Grounded reassurance + `wait` / `end`.
 """
 
 from __future__ import annotations
@@ -40,6 +29,18 @@ from .config import call_llm_json
 
 
 # ── Pattern Dictionaries ──────────────────────────────────────────────────────
+
+RESCHEDULE_PATTERNS = [
+    r"\brebook\b",
+    r"\breschedule\b",
+    r"\bcancel\s+and\s+(rebook|reschedule|book|change|shift|move)\b",
+    r"\b(change|shift|move|postpone|update)\s+(my\s+|the\s+)?(slot|time|date|appointment|booking|session)\b",
+    r"\b(different|another|new)\s+(slot|time|day|date)\b",
+]
+
+BOOKING_CANCEL_ONLY_PATTERNS = [
+    r"\bcancel\s+(my\s+|the\s+|this\s+)?(appointment|booking|slot|session|visit|order)\b",
+]
 
 CANNED_AUTO_REPLY_PATTERNS = [
     r"thank\s*you\s+for\s+(contacting|reaching\s+out|messaging)",
@@ -69,9 +70,8 @@ HOSTILE_OR_OPTOUT_PATTERNS = [
     r"\bno\s+thanks?\b",
     r"^\s*no\s*\.?\s*$",
     r"^\s*nope\s*\.?\s*$",
-    r"\bcancel\b",
-    r"\band\s+mat\s+bhejo\b",
-    r"\bmat\s+karo\s+message\b",
+    r"\bmat\s+(bhejo|karo\s+message)\b",
+    r"\bband\s+karo\b",
 ]
 
 OUT_OF_SCOPE_PATTERNS = [
@@ -81,15 +81,28 @@ OUT_OF_SCOPE_PATTERNS = [
     (r"\brent\s+dispute\b|\blawyer\b|\bcourt\b|\blegal\s+case\b", "legal matters"),
 ]
 
+# Note: Bare "tomorrow" / "next week" are intentionally excluded so booking requests
+# like "Yes, book me for tomorrow 6pm" commit properly rather than deferring.
 DEFER_BUSY_PATTERNS = [
+    r"\bnot\s+(right\s+)?now\b",
+    r"\bnot\s+today\b",
+    r"\bnot\s+yet\b",
+    r"\babhi\s+nahi\b",
+    r"\bbaad\s+me(in)?\b",
+    r"\bruk\s+ja(o)?\b",
+    r"\bthoda\s+ruk\b",
+    r"\bmaybe\s+later\b",
     r"\blater\b",
-    r"\bbusy\s+right\s+now\b",
+    r"\bsome\s+other\s+time\b",
+    r"\bbusy(\s+right\s+now|\s+today|\s+now)?\b",
     r"\bin\s+a\s+(meeting|clinic|surgery|session)\b",
-    r"\btomorrow\b",
-    r"\bnext\s+week\b",
-    r"\blet\s+me\s+think\b",
-    r"\bneed\s+time\b",
+    r"\blet\s+me\s+(think|check)\b",
+    r"\bneed\s+(some\s+)?time\b",
     r"\bcheck\s+and\s+tell\b",
+    r"\bhold\s+on\b",
+    r"\b(call|message|text|ping|remind|contact|reach\s+out|talk|check\s+back)\s+(me\s+|us\s+)?(again\s+)?(tomorrow|next\s+week|after)\b",
+    r"\byes,?\s+but\s+(not|later|wait|hold|busy|after)\b",
+    r"\bhaan,?\s+(par|lekin|magar)\s+(abhi\s+nahi|baad)\b",
 ]
 
 COMMITMENT_PATTERNS = [
@@ -101,9 +114,9 @@ COMMITMENT_PATTERNS = [
     r"\byep\b",
     r"\bsure\b",
     r"\bconfirm\b",
-    r"\bbook\s*(me|it|slot)?\b",
+    r"\bbook\s*(me|it|slot|for)?\b",
     r"\bsounds\s+good\b",
-    r"\bplease\s+(send|do|share|draft|schedule|proceed|update)\b",
+    r"\bplease\s+(send|do|share|draft|schedule|proceed|update|book)\b",
     r"\btry\s+(it|a\s+campaign|this)\b",
     r"\breach\s+out\b",
     r"\bjudna\s+hai\b",
@@ -166,48 +179,55 @@ def _build_action_execution_body(
     trigger: Optional[dict[str, Any]],
     customer: Optional[dict[str, Any]],
 ) -> str:
-    """Construct a concrete, grounded execution/draft response after merchant or customer commitment."""
+    """Construct a concrete, context-grounded execution response without inventing facts."""
     merchant = merchant or {}
     category = category or {}
     trigger = trigger or {}
+    t_payload = trigger.get("payload") if isinstance(trigger.get("payload"), dict) else {}
     identity = merchant.get("identity") or {}
-    biz_name = identity.get("name", "your business")
-    locality = identity.get("locality", identity.get("city", "your area"))
+    biz_name = identity.get("name") or "your business"
+    locality = identity.get("locality") or identity.get("city") or ""
+    loc_suffix = f" ({locality})" if locality else ""
+
     m_offers = [o.get("title") for o in (merchant.get("offers") or []) if o.get("status") == "active" and o.get("title")]
     cat_offers = [o.get("title") for o in (category.get("offer_catalog") or []) if o.get("title")]
-    active_offer = m_offers[0] if m_offers else (cat_offers[0] if cat_offers else "your featured service")
+    offer_ref = m_offers[0] if m_offers else (cat_offers[0] if cat_offers else "")
 
     if from_role == "customer":
         c_name = ((customer or {}).get("identity") or {}).get("name", "").split("(")[0].strip()
         prefix = f"Confirmed, {c_name}! " if c_name else "Confirmed! "
         return (
-            f"{prefix}Done — your booking/request with {biz_name} ({locality}) is locked in. "
-            f"Sending your confirmation note now, and we will share a quick reminder ahead of time."
+            f"{prefix}Done — your booking request with {biz_name}{loc_suffix} is confirmed. "
+            f"Sending your confirmation details now, and we will share a reminder before your visit."
         )
 
     t_kind = trigger.get("kind", "")
     cust_agg = merchant.get("customer_aggregate") or {}
 
     if t_kind in {"research_digest", "research_digest_release"}:
-        cohort = cust_agg.get("high_risk_adult_count") or cust_agg.get("total_unique_ytd") or "repeat"
+        cohort = cust_agg.get("high_risk_adult_count") or cust_agg.get("total_unique_ytd")
+        cohort_str = f"your {cohort} patients" if cohort else "your patient list"
+        offer_line = f" — our {offer_ref} slots are open this week" if m_offers else ""
         return (
-            f"Done — sending the 2-page summary now. Here is the ready patient WhatsApp draft for {biz_name} ({locality}):\n"
-            f"\"Routine recall checkups make a measurable difference in preventive care — our {active_offer} slots are open this week. Reply 1 to book.\"\n"
-            f"Reply CONFIRM to proceed with scheduling the GBP post + sending to your {cohort} roster."
+            f"Done — sending the summary now. Here is the ready patient WhatsApp draft for {biz_name}{loc_suffix}:\n"
+            f"\"Routine preventive checkups make a measurable difference{offer_line}. Reply YES to book a convenient slot.\"\n"
+            f"Reply CONFIRM to proceed with scheduling the GBP post and sharing with {cohort_str}."
         )
 
     if t_kind == "supply_alert":
-        mol = (trigger.get("payload") or {}).get("molecule", "affected")
-        batches = ", ".join((trigger.get("payload") or {}).get("affected_batches") or ["flagged"])
+        mol = t_payload.get("molecule") or "the affected medicine"
+        batches_list = [str(b) for b in (t_payload.get("affected_batches") or []) if b]
+        batch_clause = f" (batches {', '.join(batches_list)})" if batches_list else ""
         return (
-            f"Done — filtered your repeat-Rx list for {mol} ({batches}). Here is the customer replacement draft from {biz_name} ({locality}):\n"
-            f"\"Quick batch check from {biz_name}: if your recent {mol} strip matches {batches}, bring it in for a free replacement pack.\"\n"
-            f"Reply CONFIRM to proceed and dispatch this alert now."
+            f"Done — filtered your repeat-Rx list for {mol}{batch_clause}. Here is the customer replacement draft from {biz_name}{loc_suffix}:\n"
+            f"\"Important notice from {biz_name}: if you purchased {mol}{batch_clause} recently, please bring the strip in for a replacement check.\"\n"
+            f"Reply CONFIRM to proceed and dispatch this note now."
         )
 
+    offer_clause = f" featuring \"{offer_ref}\"" if offer_ref else ""
     return (
-        f"Done — sending the draft live for {biz_name} ({locality}) around \"{active_offer}\". "
-        f"Here is the scheduled next step: GBP post queued for tomorrow 10am + performance snapshot in 24h. "
+        f"Done — sending the draft live for {biz_name}{loc_suffix}{offer_clause}. "
+        f"Here is the next step: your GBP update and campaign draft are queued for publishing. "
         f"Reply CONFIRM to proceed immediately."
     )
 
@@ -216,12 +236,12 @@ REPLY_SYSTEM_PROMPT = """You are Vera — magicpin's AI growth assistant handlin
 
 STRICT RULES:
 1. If `mode == "action_commit"`: The user ALREADY agreed/committed! Switch IMMEDIATELY to execution mode:
-   - Deliver the promised draft, checklist, or campaign action right now using concrete facts from the merchant/trigger context.
+   - Deliver the promised draft, checklist, or booking confirmation right now using ONLY facts present in the provided merchant/trigger/customer JSON.
    - Include clear action words ("Done", "Sending", "Here is the draft", "Reply CONFIRM to proceed").
    - NEVER re-qualify! NEVER use the phrases "would you", "do you", "can you tell", "what if", or "how about".
 2. If `mode == "curveball_redirect"`: Politely state in 1 short line that the out-of-scope topic (e.g. GST/tax/loans) is outside Vera's scope, then smoothly redirect back to the active merchant growth topic/trigger.
-3. If `mode == "answer_question"`: Answer the merchant's doubt or question honestly and concisely using ONLY facts from the context (never fabricate data; if an offer isn't active, clarify we'll create one from the category catalog), and give a simple "Reply CONFIRM to proceed" next step.
-4. ZERO URLs (`http://`, `https://`, `www.`). Never repeat a previously sent bot message verbatim.
+3. If `mode == "answer_question"`: Answer honestly and concisely using ONLY facts from the context (never invent numbers, batches, sources, or discounts).
+4. ZERO fabrication and ZERO URLs (`http://`, `https://`, `www.`). Never repeat a previously sent bot message verbatim.
 
 Return ONLY valid JSON:
 {
@@ -252,7 +272,6 @@ def handle_reply(
     prior_turns = conv.get("turns") or []
     sent_bodies: set[str] = set(conv.get("sent_bodies") or set())
 
-    # Extract prior inbound messages in this conversation to detect verbatim repetition
     prior_inbound = [
         t.get("body", "").strip().lower()
         for t in prior_turns
@@ -260,7 +279,35 @@ def handle_reply(
     ]
     is_repeated_verbatim = bool(msg_lower and msg_lower in prior_inbound)
 
-    # 1. Hostile / explicit opt-out -> graceful END immediately
+    identity = ((merchant or {}).get("identity") or {})
+    biz_name = identity.get("name") or "our team"
+    t_payload = (trigger or {}).get("payload") if isinstance((trigger or {}).get("payload"), dict) else {}
+
+    # 1. Reschedule / Rebook ("cancel and rebook", "reschedule my slot", "change time")
+    # Checked BEFORE opt-out so "cancel and rebook" never closes chat or opts out!
+    if _matches_any(msg_lower, RESCHEDULE_PATTERNS):
+        slots = [s.get("label") for s in (t_payload.get("available_slots") or []) if isinstance(s, dict) and s.get("label")]
+        if slots:
+            slot_hint = f" Available options include {', '.join(slots[:2])} — or share any day/time that works best for you."
+        else:
+            slot_hint = " Please share the new day and time that works best for you, and we will lock it in right away."
+        return {
+            "action": "send",
+            "body": f"Sure — I've released your previous slot with {biz_name}.{slot_hint}",
+            "cta": "open_ended",
+            "rationale": f"{from_role.capitalize()} requested to cancel and rebook / reschedule; keeping thread active to lock new slot.",
+        }
+
+    # 2. Single-Appointment Cancel (without hostile opt-out)
+    if _matches_any(msg_lower, BOOKING_CANCEL_ONLY_PATTERNS) and not _matches_any(msg_lower, HOSTILE_OR_OPTOUT_PATTERNS):
+        return {
+            "action": "send",
+            "body": f"Understood — I've cancelled that booking with {biz_name}. Just message here anytime if you'd like to book a fresh slot later.",
+            "cta": "open_ended",
+            "rationale": f"{from_role.capitalize()} cancelled current booking without opting out of future outreach.",
+        }
+
+    # 3. Hostile / explicit opt-out -> graceful END immediately + opt-out suppression
     if _matches_any(msg_lower, HOSTILE_OR_OPTOUT_PATTERNS):
         return {
             "action": "end",
@@ -268,7 +315,7 @@ def handle_reply(
             "_opt_out": True,
         }
 
-    # 2. Canned WhatsApp Business Auto-Reply or Repeated Non-Engaged Verbatim Echo
+    # 4. Canned WhatsApp Business Auto-Reply or Repeated Non-Engaged Verbatim Echo
     is_canned_auto = _matches_any(msg_lower, CANNED_AUTO_REPLY_PATTERNS)
     if is_canned_auto or (is_repeated_verbatim and turn_number >= 2 and not _matches_any(msg_lower, COMMITMENT_PATTERNS)):
         return {
@@ -277,11 +324,10 @@ def handle_reply(
             "_auto_reply": True,
         }
 
-    # 3. Out-of-scope curveball (e.g., "Btw can you help me with my GST filing?")
+    # 5. Out-of-scope curveball (e.g., "Btw can you help me with my GST filing?")
     for pattern, topic_label in OUT_OF_SCOPE_PATTERNS:
         if re.search(pattern, msg_lower, re.IGNORECASE):
-            biz_name = ((merchant or {}).get("identity") or {}).get("name", "your business")
-            t_kind = (trigger or {}).get("kind", "growth update").replace("_", " ")
+            t_kind = ((trigger or {}).get("kind") or "growth update").replace("_", " ")
             body = (
                 f"I'll have to leave {topic_label} to your CA or specialist — that's outside what I handle directly. "
                 f"Coming back to {biz_name}'s {t_kind}: reply CONFIRM and I'll send the ready draft right away."
@@ -293,12 +339,22 @@ def handle_reply(
                 "rationale": f"Out-of-scope ask ({topic_label}) politely declined and redirected back to the active growth thread.",
             }
 
-    # 4. Explicit commitment / intent transition -> immediate ACTION mode (even if followed by "What's next?")
-    has_commitment = _matches_any(msg_lower, COMMITMENT_PATTERNS)
-    has_skepticism = _matches_any(msg_lower, SKEPTICAL_OR_QUESTION_PATTERNS)
     has_deferral = _matches_any(msg_lower, DEFER_BUSY_PATTERNS)
+    has_skepticism = _matches_any(msg_lower, SKEPTICAL_OR_QUESTION_PATTERNS)
+    has_commitment = _matches_any(msg_lower, COMMITMENT_PATTERNS)
 
-    if has_commitment and not has_skepticism and not has_deferral:
+    # 6. Deferral / Hesitation ("yes but not now", "abhi nahi", "later", "message me tomorrow")
+    # Checked BEFORE commitment so "yes but not now" always waits instead of confirming!
+    if has_deferral:
+        return {
+            "action": "wait",
+            "wait_seconds": 3600,
+            "body": "No rush at all — take your time, and just reply CONFIRM whenever you're ready to proceed.",
+            "rationale": f"{from_role.capitalize()} deferred or asked for time ('not now' / 'later'); backing off 60 minutes.",
+        }
+
+    # 7. Explicit commitment / intent transition -> immediate ACTION mode
+    if has_commitment and not has_skepticism:
         fallback_body = _build_action_execution_body(
             from_role=from_role,
             user_message=raw_msg,
@@ -307,7 +363,6 @@ def handle_reply(
             trigger=trigger,
             customer=customer,
         )
-        # Try LLM for tailored draft if context + API key exist, then enforce anti-qualifying guardrails
         llm_body = None
         if merchant and from_role == "merchant":
             prompt = (
@@ -322,7 +377,6 @@ def handle_reply(
             if res and res.get("action") == "send" and isinstance(res.get("body"), str) and len(res["body"].strip()) > 20:
                 candidate = _strip_qualifying_phrases(res["body"].strip())
                 candidate = re.sub(r"https?://\S+", "", candidate).strip()
-                # Ensure judge_simulator actioning signal is present
                 if not any(w in candidate.lower() for w in ["done", "sending", "draft", "here", "confirm", "proceed", "next"]):
                     candidate = f"Done — sending now. {candidate}"
                 if candidate not in sent_bodies:
@@ -340,16 +394,7 @@ def handle_reply(
             "rationale": f"Explicit {from_role} commitment detected; transitioned directly from qualification to action execution.",
         }
 
-    # 5. Merchant/customer asks for time / deferral ("let me think", "busy right now", "later")
-    if has_deferral:
-        return {
-            "action": "wait",
-            "wait_seconds": 3600,
-            "body": "No rush at all — take your time, and just reply CONFIRM whenever you'd like me to proceed.",
-            "rationale": f"{from_role.capitalize()} requested time to think; backing off 60 minutes.",
-        }
-
-    # 6. Curious-ask answer from merchant (e.g., merchant names a popular service/dish on a curious_ask_due thread)
+    # 8. Curious-ask answer from merchant
     if (
         from_role == "merchant"
         and (trigger or {}).get("kind") == "curious_ask_due"
@@ -357,12 +402,12 @@ def handle_reply(
         and "?" not in raw_msg
         and not has_skepticism
     ):
-        biz_name = ((merchant or {}).get("identity") or {}).get("name", "your store")
-        locality = ((merchant or {}).get("identity") or {}).get("locality", "your area")
+        locality = identity.get("locality") or identity.get("city") or ""
+        loc_str = f" ({locality})" if locality else ""
         service_mentioned = raw_msg.strip().rstrip(".!")
         body = (
-            f"Done — great pick! Here is your ready Google post + customer WhatsApp reply for {service_mentioned} at {biz_name} ({locality}):\n"
-            f"\"Most-requested this week at {biz_name}: {service_mentioned}! Message us here to check today's open slots & pricing.\"\n"
+            f"Done — great pick! Here is your ready Google post + customer WhatsApp reply for {service_mentioned} at {biz_name}{loc_str}:\n"
+            f"\"Most-requested this week at {biz_name}: {service_mentioned}! Message us here to check open slots & pricing.\"\n"
             f"Reply CONFIRM to publish this on your GBP now."
         )
         return {
@@ -372,7 +417,7 @@ def handle_reply(
             "rationale": "Merchant answered curious-ask prompt; immediately delivered promised GBP post + WhatsApp template.",
         }
 
-    # 7. Low-signal / unintelligible / single-word non-committal noise on turn >= 2 -> end as non-engagement
+    # 9. Low-signal / unintelligible noise on turn >= 2 -> end as non-engagement
     low_signal_tokens = {"k", "hmm", "hm", "seen", "noted", "hi", "hello", "hey", "thanks", "thank you", "thx"}
     is_noise = (
         msg_lower in low_signal_tokens
@@ -386,16 +431,14 @@ def handle_reply(
             "_auto_reply": True,
         }
 
-    # 8. Skepticism / question ("Where is this demand?", "What offer will you send?", "Are you sure?")
-    # Note: scenario_test & operational specs expect polite clarification/wait or grounded reassurance.
+    # 10. Skepticism / clarifying question
     if has_skepticism or "?" in raw_msg:
-        identity = ((merchant or {}).get("identity") or {})
-        locality = identity.get("locality", identity.get("city", "your locality"))
+        locality = identity.get("locality") or identity.get("city") or "your area"
         m_offers = [o.get("title") for o in ((merchant or {}).get("offers") or []) if o.get("status") == "active" and o.get("title")]
-        offer_detail = f"your active \"{m_offers[0]}\"" if m_offers else "a fresh service-at-price offer tailored to your catalog"
+        offer_detail = f"your active \"{m_offers[0]}\"" if m_offers else "an offer from your catalog only if you approve"
         body = (
-            f"Fair question — all numbers come directly from your {locality} listing & category benchmark snapshot, "
-            f"and we'll feature {offer_detail} only after your sign-off. Reply CONFIRM whenever you're ready to proceed."
+            f"Fair question — every metric comes straight from your {locality} listing & category snapshot, "
+            f"and we will feature {offer_detail}. Reply CONFIRM whenever you'd like to proceed."
         )
         return {
             "action": "wait",
@@ -404,12 +447,12 @@ def handle_reply(
             "rationale": f"{from_role.capitalize()} asked a clarifying/skeptical question; provided grounded explanation and waiting for confirmation.",
         }
 
-    # 9. Default turn-1 ambiguous response -> wait gracefully
+    # 11. Default turn-1 ambiguous response -> wait gracefully
     if from_role == "customer":
         return {
             "action": "wait",
             "wait_seconds": 1800,
-            "body": "Could you reply 1 / YES to confirm your preferred slot, or share a time that works better?",
+            "body": "Could you reply YES to confirm your preferred slot, or share a day and time that works better?",
             "rationale": "Customer message ambiguous on first turn; clarifying slot confirmation before booking.",
         }
 
