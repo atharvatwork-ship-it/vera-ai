@@ -256,6 +256,7 @@ def _trigger_strategy_guide(
     digest_item: Optional[dict[str, Any]],
     seasonal_beat: Optional[dict[str, Any]],
     customer: Optional[dict[str, Any]],
+    merchant: Optional[dict[str, Any]] = None,
 ) -> str:
     """Build context-driven decision guidance without hardcoding sample numbers."""
     guides: list[str] = []
@@ -282,6 +283,12 @@ def _trigger_strategy_guide(
             guides.append("Use warm, respectful, zero-guilt English tailored to the customer's visit history and preferred slots.")
         return "\n".join(f"- {g}" for g in guides)
 
+    m_langs = [str(x).lower() for x in ((merchant or {}).get("identity") or {}).get("languages", []) if x]
+    if "hi" in m_langs and "en" not in m_langs:
+        guides.append(
+            "LANGUAGE FIT (CRITICAL FOR MERCHANT FIT): Merchant's language preference is Hindi (`['hi']`). Write in natural, respectful Roman-script Hinglish/Hindi (e.g., 'Namaste <Owner> ji, <Business> (<Locality>) ke 30d stats...') while keeping exact numbers, dates, and 'Reply YES' crystal clear."
+        )
+
     if digest_item:
         src = digest_item.get("source")
         if src:
@@ -298,23 +305,27 @@ def _trigger_strategy_guide(
 
     if kind == "active_planning_intent":
         guides.append(
-            "INTENT CONTINUATION: The merchant already asked what this looks like (`merchant_last_message`). Deliver a concrete 3-part starter outline right away anchored in their active offer/price and locality — do NOT re-qualify and do NOT invent fake bundle discounts."
+            "INTENT CONTINUATION: The merchant already asked what this looks like (`merchant_last_message`). Cite their 30d views/calls/CTR + locality + active offer ₹ price first, then deliver a concrete 3-part starter outline right away — do NOT re-qualify and do NOT invent fake bundle discounts."
         )
     elif kind == "ipl_match_today":
         guides.append(
-            "IPL MATCH OPERATOR NUANCE: Include exact match, venue, and start time. Check `is_weeknight`: if false (weekend/Saturday), note Saturday covers dip and recommend pivoting promos to delivery/home-watch orders rather than dine-in."
+            "IPL MATCH OPERATOR NUANCE: Cite exact match, venue, start time, 30d views/calls/CTR, AND exact 30d delivery vs dine-in order counts + active offer ₹ title. Check `is_weeknight`: if false (weekend/Saturday), note Saturday dine-in covers dip and recommend pivoting promos to delivery/home-watch orders."
         )
     elif kind == "curious_ask_due":
         guides.append(
-            "ASK-THE-MERCHANT RECIPROCITY: Cite their 30d metrics first, ask ONE crisp question about this week's top customer request, and offer to turn their reply into a GBP post + WhatsApp customer draft."
+            "ASK-THE-MERCHANT RECIPROCITY: Cite their 30d metrics + locality + active offer first, ask ONE crisp question about this week's top customer request, and offer to turn their reply into a GBP post + WhatsApp customer draft."
+        )
+    elif kind in {"gbp_unverified", "unverified_gbp"}:
+        guides.append(
+            "UNVERIFIED GBP ACTION: Cite their 30d views/calls/CTR vs peer avg, locality, established year/roster count, the exact `estimated_uplift_pct` (e.g. 30% uplift), and exact `verification_path` (postcard or phone call), then offer a step-by-step verification walkthrough via 'Reply YES'."
         )
     elif kind in {"recall_due", "chronic_refill_due", "wedding_package_followup", "bridal_followup", "trial_followup", "customer_lapsed_hard", "customer_lapsed_soft", "appointment_tomorrow"}:
         guides.append(
-            "MERCHANT APPROVAL FOR CUSTOMER FOLLOW-UP (`send_as = vera`): Customer context is not attached, so address the merchant directly and include ALL trigger specifics (dates, slots, molecules, wedding countdown, days lapsed, previous focus) so they can reply YES to send the customer WhatsApp draft."
+            "MERCHANT APPROVAL FOR CUSTOMER FOLLOW-UP (`send_as = vera`): Customer identity is NOT provided — refer to them naturally as 'a repeat patient' / 'a past member' / 'your bridal trial client' / 'a recent trial visitor' (NEVER invent a customer name or relationship like 'your grandfather', and NEVER print internal IDs). Include ALL trigger specifics (dates, slots, molecules, wedding countdown, days lapsed, previous focus) + merchant 30d stats & active offer so they can reply YES to send the WhatsApp draft."
         )
     else:
         guides.append(
-            "Lead with the exact trigger 'why now' (numbers, baseline delta, dates), tie it to 2+ verified Merchant stats/offers/signals in category-native voice, add urgency/loss-aversion, and end with ONE zero-friction CTA."
+            "Lead with the exact trigger 'why now' (numbers, baseline delta, dates), tie it to 30d views/calls/CTR vs peer avg + locality + active offer/roster count in category-native voice, add urgency/loss-aversion, and end with ONE zero-friction 'Reply YES' CTA."
         )
 
     return "\n".join(f"- {g}" for g in guides)
@@ -332,10 +343,20 @@ VALID_CTAS = {
 
 
 def _sanitize_body(body: str, category: dict[str, Any]) -> str:
-    """Enforce hard constraints: zero URLs (-3 penalty), no taboo phrases, clean whitespace."""
-    text = (body or "").strip()
+    """Enforce hard constraints: zero URLs (-3 penalty), zero internal IDs (-1 penalty), no taboo phrases."""
+    text = (
+        (body or "")
+        .replace("\u202f", " ")
+        .replace("\u00a0", " ")
+        .replace("\u2011", "-")
+        .replace("\u2010", "-")
+        .strip()
+    )
     text = re.sub(r"https?://\S+", "", text)
     text = re.sub(r"\bwww\.\S+", "", text)
+    # Strip any accidental internal entity IDs such as (c_010), c_010_rashmi, m_001, trg_002
+    text = re.sub(r"\(\s*(?:c|m|trg)_\d+[a-z0-9_]*\s*\)", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:c|m|trg)_\d+[a-z0-9_]*\b", "", text, flags=re.IGNORECASE)
 
     voice = category.get("voice") or {}
     taboos = (voice.get("vocab_taboo") or []) + (voice.get("taboos") or [])
@@ -1109,18 +1130,22 @@ def _deterministic_grounded_compose(
 
 SYSTEM_PROMPT = """You are Vera — magicpin's high-signal AI growth assistant for Indian merchants (`send_as = "vera"`) and merchant-to-customer outreach (`send_as = "merchant_on_behalf"`) on WhatsApp.
 
-GOAL: Score 10/10 on every dimension (Target: 280–480 chars, crisp WhatsApp copy, ZERO fluff):
-1. SPECIFICITY (10/10): Include 3+ verifiable facts from the VERIFIED FACTS SHEET: exact counts/prices (views, calls, ₹ offer, baseline comparison), exact dates/windows/times (e.g. "30d", "7d", deadlines, match times, establishment year), and the verbatim `source` citation whenever Resolved Digest Item has a `source`. Use pre-computed percentages verbatim (never turn -0.30 into 0.3%).
-2. CATEGORY FIT (10/10): Speak in the category's native voice & register (`dentists`: Dr. <Name>, peer-clinical terms; `restaurants`: fellow operator, covers/orders/delivery; `salons`: warm practical expert, appointments/bridal/walk-ins; `gyms`: energetic coach, footfall/retention/trials; `pharmacies`: trustworthy precise pharmacist, molecules/batches/chronic Rx). NEVER use any word in `vocab_taboo`.
+GOAL: Score 9–10/10 on ALL 5 judge dimensions (Target: 320–500 chars, dense & crisp WhatsApp copy, ZERO fluff):
+1. SPECIFICITY (10/10): Pack 4+ verifiable facts from the VERIFIED FACTS SHEET & TRIGGER:
+   - Exact merchant 30d counts & CTR peer comparison verbatim (views, calls, CTR vs peer avg).
+   - Exact trigger numbers, dates, deadlines, slot times, molecules/batches, or match venue & start time.
+   - Exact ₹ active offer title (or 1 proposed Category Offer Catalog idea if Active Offers is NONE) + roster/order counts when present.
+   - Verbatim `Source` citation whenever Resolved Digest has a source. Use pre-computed percentages verbatim (never turn -30% into -0.3%).
+2. CATEGORY FIT (10/10): Match native category voice (`dentists`: "Dr. <Name>", clinical peer register; `restaurants`: fellow operator, covers/delivery/dine-in; `salons`: warm practical, appointments/bridal/packages; `gyms`: energetic coach, footfall/churn/trials; `pharmacies`: precise trustworthy pharmacist, molecules/batches/chronic Rx). NEVER use any word in `vocab_taboo`.
 3. MERCHANT / CUSTOMER FIT (10/10):
-   - `send_as = "vera"`: Use owner name, business name, locality, 30d metrics, active offers (or suggest 1 from Category Offer Catalog without claiming it's live), and relevant merchant signals.
-   - `send_as = "merchant_on_behalf"`: Speak FROM the business TO the customer (NEVER mention Vera or magicpin). Honor `language_pref` (`hi-en mix` -> natural Hinglish; `hi`/senior -> respectful `Namaste ... ji`) and `preferred_slots`.
-4. DECISION QUALITY (10/10): Lead immediately with WHY NOW from the trigger + operator nuance (e.g. Saturday IPL covers dip -> push delivery combo; seasonal gym dip -> focus on retention; active planning intent -> give the concrete 3-part starter outline right away; customer-scoped trigger with no Customer Context -> propose the specific customer WhatsApp draft with exact dates/slots/molecules for merchant approval).
-5. ENGAGEMENT COMPULSION (10/10): Use concrete urgency, loss-aversion, or baseline gap, externalize the work ("I've drafted..."), and end with ONE low-friction CTA ("Reply YES...", "Reply CONFIRM", etc.).
+   - `send_as = "vera"`: Always include owner salutation, business name, AND locality, plus their real 30d performance, active offer, and language preference (if `Languages` is `['hi']` without `'en'`, write in respectful Roman Hinglish/Hindi).
+   - `send_as = "merchant_on_behalf"`: Speak FROM the business TO the customer (NEVER mention Vera or magicpin). Honor `language_pref` and `preferred_slots`.
+4. DECISION QUALITY (10/10): Connect WHY NOW directly to the merchant's situation (Saturday IPL covers dip -> pivot to delivery combo; seasonal gym dip -> retention campaign; active planning intent -> concrete 3-part starter outline immediately; customer-scoped trigger with `CUSTOMER: None` -> ask merchant's approval to send a ready customer WhatsApp draft citing all dates/slots/molecules).
+5. ENGAGEMENT COMPULSION (10/10): Frame concrete loss-aversion or peer-benchmark gap, externalize effort ("I've drafted..."), and end with ONE zero-friction CTA ("Reply YES...", "Reply CONFIRM", etc.).
 
 HARD ANTI-FABRICATION RULES:
-- ZERO fabrication: NEVER invent numbers, percentages, batches, sources, discounts, dates, or trends not explicitly in the VERIFIED FACTS SHEET or CONTEXT below.
-- If `CUSTOMER` is `None`, NEVER guess or extract a patient/customer name from `trigger_id` or `suppression_key`.
+- ZERO fabrication: NEVER invent numbers, percentages, customer names, family relationships, batches, sources, discounts, or dates not in the prompt.
+- NEVER output internal IDs or schema keys (`c_001`, `m_001`, `trg_`, `recall_due`, `customer_lapsed_hard`).
 - ZERO URLs: NEVER output `http://`, `https://`, or `www.` links.
 
 Respond ONLY with valid JSON:
@@ -1128,7 +1153,6 @@ Respond ONLY with valid JSON:
   "body": "<WhatsApp message text>",
   "cta": "binary_yes_no" | "open_ended" | "binary_confirm_cancel" | "multi_choice_slot" | "none",
   "send_as": "vera" | "merchant_on_behalf",
-  "suppression_key": "<exact suppression_key from trigger>",
   "rationale": "<1-2 sentence explanation linking trigger + context facts + CTA>"
 }"""
 
@@ -1139,6 +1163,7 @@ def _build_verified_facts_sheet(
     trigger: dict[str, Any],
     digest_item: Optional[dict[str, Any]],
     seasonal_beat: Optional[dict[str, Any]],
+    send_as: str = "vera",
 ) -> str:
     """Pre-compute exact percentages, baselines, and dates so the LLM never misreads decimals."""
     lines: list[str] = []
@@ -1148,22 +1173,23 @@ def _build_verified_facts_sheet(
     delta_7d = perf.get("delta_7d") or {}
     t_payload = trigger.get("payload") if isinstance(trigger.get("payload"), dict) else {}
 
-    perf_str = _format_perf_metrics(perf, peer)
-    if perf_str:
-        lines.append(f"- Merchant 30d Performance: {perf_str}")
+    if send_as == "vera":
+        perf_str = _format_perf_metrics(perf, peer)
+        if perf_str:
+            lines.append(f"- Merchant 30d Performance (use CTR comparison verbatim): {perf_str}")
 
-    d_parts = []
-    for k, lbl in [("views_pct", "7d views"), ("calls_pct", "7d calls"), ("ctr_pct", "7d CTR")]:
-        ps = _pct_display(delta_7d.get(k), signed=True)
-        if ps:
-            d_parts.append(f"{lbl} {ps}")
-    if d_parts:
-        lines.append(f"- Merchant 7d Deltas: {', '.join(d_parts)}")
+        d_parts = []
+        for k, lbl in [("views_pct", "7d views"), ("calls_pct", "7d calls"), ("ctr_pct", "7d CTR")]:
+            ps = _pct_display(delta_7d.get(k), signed=True)
+            if ps:
+                d_parts.append(f"{lbl} {ps}")
+        if d_parts:
+            lines.append(f"- Merchant 7d Deltas: {', '.join(d_parts)}")
 
-    if identity.get("established_year"):
-        lines.append(f"- Established: {identity['established_year']}, GBP Verified: {identity.get('verified')}")
-    if identity.get("languages"):
-        lines.append(f"- Languages: {identity['languages']}")
+        if identity.get("established_year"):
+            lines.append(f"- Established: {identity['established_year']}, GBP Verified: {identity.get('verified')}")
+        if identity.get("languages"):
+            lines.append(f"- Languages: {identity['languages']}")
 
     # Pre-convert trigger payload percentage fields
     tp_facts: list[str] = []
@@ -1177,14 +1203,15 @@ def _build_verified_facts_sheet(
     if tp_facts:
         lines.append(f"- Pre-computed Trigger Values: {', '.join(tp_facts)}")
 
-    if digest_item:
-        src = digest_item.get("source")
-        lines.append(
-            f"- Resolved Digest: \"{digest_item.get('title', '')}\" | Source: {src or 'None'} | "
-            f"Summary: {digest_item.get('summary', '')} | Actionable: {digest_item.get('actionable', '')}"
-        )
-    if seasonal_beat:
-        lines.append(f"- Seasonal Beat ({seasonal_beat.get('month_range', '')}): {seasonal_beat.get('note', '')}")
+    if send_as == "vera":
+        if digest_item:
+            src = digest_item.get("source")
+            lines.append(
+                f"- Resolved Digest: \"{digest_item.get('title', '')}\" | Source: {src or 'None'} | "
+                f"Summary: {digest_item.get('summary', '')} | Actionable: {digest_item.get('actionable', '')}"
+            )
+        if seasonal_beat:
+            lines.append(f"- Seasonal Beat ({seasonal_beat.get('month_range', '')}): {seasonal_beat.get('note', '')}")
 
     return "\n".join(lines)
 
@@ -1243,8 +1270,12 @@ def compose(
         digest_item=digest_item,
         seasonal_beat=seasonal_beat,
         customer=customer,
+        merchant=merchant,
     )
-    verified_facts = _build_verified_facts_sheet(category, merchant, trigger, digest_item, seasonal_beat)
+    verified_facts = _build_verified_facts_sheet(
+        category, merchant, trigger, digest_item, seasonal_beat, send_as=send_as
+    )
+    ctr_comparison = _format_ctr_comparison(merchant.get("performance") or {}, category.get("peer_stats") or {})
     voice = category.get("voice") or {}
     compact_voice = {
         "tone": voice.get("tone"),
@@ -1253,12 +1284,34 @@ def compose(
         "vocab_taboo": (voice.get("vocab_taboo") or [])[:6],
     }
 
-    clean_trigger = {
+    clean_trigger: dict[str, Any] = {
         k: v for k, v in trigger.items()
-        if k not in {"id", "suppression_key"}
+        if k not in {"id", "customer_id", "merchant_id", "suppression_key", "_ctx_sig"}
     }
+    if isinstance(clean_trigger.get("payload"), dict):
+        clean_trigger["payload"] = {
+            pk: pv for pk, pv in clean_trigger["payload"].items()
+            if pk not in {"customer_id", "merchant_id", "suppression_key"}
+        }
+
+    if send_as == "merchant_on_behalf":
+        merchant_block = (
+            f"- Business: {biz_name} | Locality: {identity.get('locality', '')}, {identity.get('city', '')} | "
+            f"Doctor/Owner: {salutation}\n"
+            f"- Active Customer Offers: {json.dumps(m_offers, ensure_ascii=False) if m_offers else 'NONE'}"
+        )
+    else:
+        merchant_block = (
+            f"- Business: {biz_name} | Locality: {identity.get('locality', '')}, {identity.get('city', '')} | Owner: {identity.get('owner_first_name', '')}\n"
+            f"- Active Offers: {json.dumps(m_offers, ensure_ascii=False) if m_offers else 'NONE'}\n"
+            f"- Roster/Aggregate: {json.dumps(merchant.get('customer_aggregate', {}), ensure_ascii=False)}\n"
+            f"- Signals: {json.dumps(merchant.get('signals', []), ensure_ascii=False)}\n"
+            f"- Reviews: {json.dumps(merchant.get('review_themes', []), ensure_ascii=False)}\n"
+            f"- Recent History: {json.dumps((merchant.get('conversation_history') or [])[-2:], ensure_ascii=False)}"
+        )
+
     user_prompt = f"""COMPOSE WHATSAPP MESSAGE:
-- send_as: "{send_as}" | suppression_key: "{supp_key}" | salutation: "{salutation}"
+- send_as: "{send_as}" | salutation: "{salutation}"
 
 === VERIFIED FACTS SHEET (PRE-COMPUTED — USE EXACTLY) ===
 {verified_facts}
@@ -1268,15 +1321,10 @@ def compose(
 
 === CATEGORY (`{cat_slug}`) ===
 - Voice: {json.dumps(compact_voice, ensure_ascii=False)}
-- Catalog Offers (ONLY if Merchant Active Offers is NONE): {json.dumps(cat_offers[:4], ensure_ascii=False)}
+{f"- Catalog Offers (ONLY if Merchant Active Offers is NONE): {json.dumps(cat_offers[:4], ensure_ascii=False)}" if send_as == "vera" else ""}
 
 === MERCHANT ===
-- Business: {biz_name} | Locality: {identity.get('locality', '')}, {identity.get('city', '')} | Owner: {identity.get('owner_first_name', '')}
-- Active Offers: {json.dumps(m_offers, ensure_ascii=False) if m_offers else "NONE"}
-- Roster/Aggregate: {json.dumps(merchant.get("customer_aggregate", {}), ensure_ascii=False)}
-- Signals: {json.dumps(merchant.get("signals", []), ensure_ascii=False)}
-- Reviews: {json.dumps(merchant.get("review_themes", []), ensure_ascii=False)}
-- Recent History: {json.dumps((merchant.get("conversation_history") or [])[-2:], ensure_ascii=False)}
+{merchant_block}
 
 === TRIGGER (WHY NOW) ===
 {json.dumps(clean_trigger, ensure_ascii=False)}
@@ -1287,7 +1335,7 @@ def compose(
     if avoid_bodies:
         user_prompt += f"\nANTI-REPETITION: Do NOT repeat: {json.dumps(list(avoid_bodies)[-3:], ensure_ascii=False)}\n"
 
-    llm_res = call_llm_json(SYSTEM_PROMPT, user_prompt, max_tokens=750)
+    llm_res = call_llm_json(SYSTEM_PROMPT, user_prompt, max_tokens=700)
 
     used_llm = False
     result: Optional[dict[str, Any]] = None
@@ -1303,6 +1351,13 @@ def compose(
             src_keyword = src.split()[0].lower()
             if src_keyword not in body_clean.lower():
                 body_clean = f"{body_clean} ({src})"
+
+        if send_as == "vera" and ctr_comparison:
+            m_peer = re.search(r"\(([^)]*peer avg[^)]*)\)", ctr_comparison)
+            if m_peer:
+                peer_clause = m_peer.group(1)
+                if peer_clause.lower() not in body_clean.lower() and "ctr" in body_clean.lower():
+                    body_clean = f"{body_clean} [{ctr_comparison}]"
 
         if avoid_bodies and body_clean in avoid_bodies:
             body_clean = f"{body_clean} ({identity.get('locality') or 'Update'})"

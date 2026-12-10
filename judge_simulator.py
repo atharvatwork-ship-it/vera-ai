@@ -277,38 +277,58 @@ class GroqProvider(LLMProvider):
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        payload_dict = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.2,
-            "max_tokens": 1500,
-        }
-        if self.model.startswith("openai/gpt-oss"):
-            payload_dict["reasoning_effort"] = "low"
+        candidate_models = [self.model]
+        for fallback_m in ("openai/gpt-oss-20b", "qwen/qwen3.8-27b"):
+            if fallback_m not in candidate_models:
+                candidate_models.append(fallback_m)
 
-        body = json.dumps(payload_dict).encode("utf-8")
+        last_err = None
+        for model_name in candidate_models:
+            payload_dict = {
+                "model": model_name,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 650,
+            }
+            if model_name.startswith("openai/gpt-oss"):
+                payload_dict["reasoning_effort"] = "low"
 
-        for attempt in range(4):
-            req = urlrequest.Request(
-                "https://api.groq.com/openai/v1/chat/completions",
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "magicpin-judge/1.0",
-                }
-            )
-            try:
-                resp = urlrequest.urlopen(req, timeout=TIMEOUT_LLM)
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"]
-            except urlerror.HTTPError as e:
-                if e.code == 429 and attempt < 3:
-                    retry_after = e.headers.get("Retry-After")
-                    wait_s = min(35.0, float(retry_after) + 0.5) if retry_after else (5.0 * (attempt + 1))
-                    time.sleep(wait_s)
-                    continue
-                raise
+            body = json.dumps(payload_dict).encode("utf-8")
+
+            for attempt in range(3):
+                req = urlrequest.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "magicpin-judge/1.0",
+                    }
+                )
+                try:
+                    resp = urlrequest.urlopen(req, timeout=TIMEOUT_LLM)
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return data["choices"][0]["message"]["content"]
+                except urlerror.HTTPError as e:
+                    last_err = e
+                    if e.code == 429:
+                        err_body = ""
+                        try:
+                            err_body = e.read().decode("utf-8", errors="ignore").lower()
+                        except Exception:
+                            pass
+                        if "tokens per day" in err_body or "tpd" in err_body:
+                            break
+                        if attempt < 2:
+                            retry_after = e.headers.get("Retry-After")
+                            wait_s = min(12.0, float(retry_after) + 0.5) if retry_after else (3.0 * (attempt + 1))
+                            time.sleep(wait_s)
+                            continue
+                        break
+                    raise
+        if last_err:
+            raise last_err
+        raise RuntimeError("Groq completion failed across candidate models")
 
 
 class OllamaProvider(LLMProvider):
@@ -539,22 +559,29 @@ RESPOND ONLY WITH THIS EXACT JSON FORMAT:
 
 === CONTEXT PROVIDED TO BOT ===
 Category: {category.get('slug', 'unknown')}
-Voice: {category.get('voice', {}).get('tone', 'unknown')}
-Taboos: {category.get('voice', {}).get('vocab_taboo', [])[:5]}
+Voice: {json.dumps(category.get('voice', {}), ensure_ascii=False)}
+Peer Stats: {json.dumps(category.get('peer_stats', {}), ensure_ascii=False)}
+Category Digest: {json.dumps(category.get('digest', []), ensure_ascii=False)}
+Category Seasonal Beats: {json.dumps(category.get('seasonal_beats', []), ensure_ascii=False)}
+Category Offer Catalog: {[o.get('title') for o in category.get('offer_catalog', []) if isinstance(o, dict)]}
 
 Merchant: {merchant.get('identity', {}).get('name', 'unknown')}
 Owner: {merchant.get('identity', {}).get('owner_first_name', 'unknown')}
 Locality: {merchant.get('identity', {}).get('locality', 'unknown')}
+Established Year: {merchant.get('identity', {}).get('established_year', '?')} | GBP Verified: {merchant.get('identity', {}).get('verified', '?')}
 Languages: {merchant.get('identity', {}).get('languages', [])}
-Performance: views={merchant.get('performance', {}).get('views', '?')}, calls={merchant.get('performance', {}).get('calls', '?')}, ctr={merchant.get('performance', {}).get('ctr', '?')}
+Subscription: {json.dumps(merchant.get('subscription', {}), ensure_ascii=False)}
+Performance: {json.dumps(merchant.get('performance', {}), ensure_ascii=False)}
+Customer Aggregate: {json.dumps(merchant.get('customer_aggregate', {}), ensure_ascii=False)}
+Review Themes: {json.dumps(merchant.get('review_themes', []), ensure_ascii=False)}
 Signals: {merchant.get('signals', [])}
 Active Offers: {[o.get('title') for o in merchant.get('offers', []) if o.get('status') == 'active']}
 
 Trigger Kind: {trigger.get('kind', 'unknown')}
-Trigger Payload: {json.dumps(trigger.get('payload', {}))}
+Trigger Payload: {json.dumps(trigger.get('payload', {}), ensure_ascii=False)}
 Trigger Urgency: {trigger.get('urgency', '?')}
 
-Customer: {json.dumps(customer.get('identity', {})) if customer else 'None (merchant-facing)'}
+Customer: {json.dumps(customer, ensure_ascii=False) if customer else 'None (merchant-facing)'}
 
 === BOT'S MESSAGE ===
 Body ({len(body)} chars): "{body}"
@@ -861,6 +888,7 @@ class JudgeSimulator:
 
             for action in actions:
                 self._score_and_display(action, verbose=False)
+            time.sleep(1.5)
 
         return True
 

@@ -39,7 +39,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 
 START_TIME = time.time()
 MAX_ACTIONS_PER_TICK = 20
-_EXECUTOR = ThreadPoolExecutor(max_workers=3)
+_EXECUTOR = ThreadPoolExecutor(max_workers=5)
 
 app = FastAPI(
     title="Vera AI — magicpin Merchant & Customer Growth Assistant",
@@ -364,8 +364,8 @@ async def tick(body: TickRequest) -> dict[str, Any]:
         loop.run_in_executor(_EXECUTOR, _compose_single_tick_action, tid, trg, body.now)
         for tid, trg in selected
     ]
-    # Hard 26-second ceiling so /v1/tick ALWAYS returns well inside the judge's 30s timeout
-    done, pending = await asyncio.wait(tasks, timeout=26.0)
+    # 13.5-second ceiling so /v1/tick returns inside both the 15s simulator client and 30s official timeout
+    done, pending = await asyncio.wait(tasks, timeout=13.5)
     for p in pending:
         p.cancel()
 

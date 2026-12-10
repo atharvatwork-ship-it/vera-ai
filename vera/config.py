@@ -29,7 +29,7 @@ BOT_VERSION = os.getenv("BOT_VERSION", "1.0.0")
 SUBMITTED_AT = os.getenv("SUBMITTED_AT", "2026-04-29T08:00:00Z")
 
 DB_PATH = os.getenv("VERA_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(__file__)), "vera_state.sqlite3"))
-LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0"))
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "9.0"))
 
 
 def _ordered_models(explicit_model: str, defaults: list[str]) -> list[str]:
@@ -188,7 +188,7 @@ def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -
                     }
                     if provider == "openrouter":
                         headers["HTTP-Referer"] = "https://magicpin.com"
-                    effective_max_tokens = max(max_tokens, 1100) if model.startswith("openai/gpt-oss") else max_tokens
+                    effective_max_tokens = max(max_tokens, 700) if model.startswith("openai/gpt-oss") else max_tokens
                     payload: dict[str, Any] = {
                         "model": model,
                         "messages": [
@@ -206,17 +206,22 @@ def call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 650) -
                     if resp.status_code == 429:
                         err_text = resp.text.lower()
                         if "tokens per day" in err_text or "tpd" in err_text:
-                            _COOLDOWN_UNTIL[model] = time.time() + 300.0
+                            _COOLDOWN_UNTIL[model] = time.time() + 600.0
                             logger.warning("Model %s hit daily token limit; failing over.", model)
                             continue
                         retry_after = resp.headers.get("retry-after")
-                        wait_s = float(retry_after) if retry_after else 1.5
-                        if wait_s <= 3.0:
+                        wait_s = float(retry_after) if retry_after else 2.0
+                        if wait_s <= 2.2:
                             time.sleep(wait_s + 0.2)
                             resp = client.post(cfg["base_url"], headers=headers, json=payload)
-                    if resp.status_code >= 400 and "response_format" in payload:
-                        # Retry once without response_format if model doesn't support json_object mode
+                        if resp.status_code == 429:
+                            _COOLDOWN_UNTIL[model] = time.time() + min(max(wait_s, 8.0), 60.0)
+                            logger.warning("Model %s hit rate limit (wait=%.1fs); failing over.", model, wait_s)
+                            continue
+                    if resp.status_code >= 400 and ("response_format" in payload or "reasoning_effort" in payload):
+                        # Retry once without response_format / reasoning_effort if model rejects them
                         payload.pop("response_format", None)
+                        payload.pop("reasoning_effort", None)
                         resp = client.post(cfg["base_url"], headers=headers, json=payload)
                     resp.raise_for_status()
                     content = resp.json()["choices"][0]["message"]["content"]
