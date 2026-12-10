@@ -762,6 +762,11 @@ Respond ONLY with a valid JSON object matching this exact schema:
 }"""
 
 
+import hashlib
+
+_COMPOSE_CACHE: dict[str, dict[str, Any]] = {}
+
+
 def compose(
     category: dict[str, Any],
     merchant: dict[str, Any],
@@ -777,6 +782,24 @@ def compose(
     category = category or {}
     merchant = merchant or {}
     trigger = trigger or {}
+
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "c": category,
+                "m": merchant,
+                "t": trigger,
+                "cu": customer,
+                "av": sorted(avoid_bodies) if avoid_bodies else [],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    if cache_key in _COMPOSE_CACHE:
+        return dict(_COMPOSE_CACHE[cache_key])
 
     t_kind = trigger.get("kind", "nudge")
     t_payload = dict(trigger.get("payload") or {})
@@ -894,4 +917,6 @@ def compose(
     )
     result["template_name"] = template_name
     result["template_params"] = template_params
+    if len(_COMPOSE_CACHE) < 2048:
+        _COMPOSE_CACHE[cache_key] = dict(result)
     return result

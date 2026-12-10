@@ -48,11 +48,26 @@ app = FastAPI(
 )
 
 
+from fastapi.exceptions import RequestValidationError
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={
+            "accepted": False,
+            "reason": "malformed_request",
+            "details": str(exc.errors()[:2]),
+        },
+    )
+
+
 # ── Request Schemas ───────────────────────────────────────────────────────────
 
 class ContextPushRequest(BaseModel):
-    scope: str
-    context_id: str
+    scope: str = ""
+    context_id: str = ""
     version: int = 1
     payload: dict[str, Any] = Field(default_factory=dict)
     delivered_at: Optional[str] = None
@@ -212,6 +227,18 @@ def _select_ranked_triggers(available_trigger_ids: list[str]) -> list[tuple[str,
         cust_rec = store.get_context_record("customer", customer_id) if customer_id else None
         customer = cust_rec["payload"] if cust_rec else None
 
+        t_rec = store.get_context_record("trigger", tid)
+        t_ver = t_rec["version"] if t_rec else 1
+        m_ver = merchant_rec["version"]
+        cat_ver = cat_rec["version"] if cat_rec else 0
+        cu_ver = cust_rec["version"] if cust_rec else 0
+        ctx_sig = f"c{cat_ver}:m{m_ver}:t{t_ver}:cu{cu_ver}"
+        supp_key = trg.get("suppression_key") or f"trg:{tid}"
+
+        # Suppress duplicate sends across consecutive ticks unless context version bumped
+        if store.is_suppressed(supp_key, ctx_sig):
+            continue
+
         # Restraint check: don't message walk-in anonymous customer with zero consent/phone
         if is_customer_unreachable(trg, customer):
             continue
@@ -221,15 +248,18 @@ def _select_ranked_triggers(available_trigger_ids: list[str]) -> list[tuple[str,
             continue
 
         seen_targets.add(target_key)
-        selected.append((tid, trg))
+        trg_with_sig = {**trg, "_ctx_sig": ctx_sig}
+        selected.append((tid, trg_with_sig))
 
     return selected
 
 
 def _compose_single_tick_action(tid: str, trg: dict[str, Any], tick_now: Optional[str]) -> Optional[dict[str, Any]]:
-    inner = trg.get("payload") if isinstance(trg.get("payload"), dict) else {}
-    merchant_id = trg.get("merchant_id") or inner.get("merchant_id")
-    customer_id = trg.get("customer_id") or inner.get("customer_id")
+    ctx_sig = trg.get("_ctx_sig", "v1")
+    clean_trg = {k: v for k, v in trg.items() if k != "_ctx_sig"}
+    inner = clean_trg.get("payload") if isinstance(clean_trg.get("payload"), dict) else {}
+    merchant_id = clean_trg.get("merchant_id") or inner.get("merchant_id")
+    customer_id = clean_trg.get("customer_id") or inner.get("customer_id")
 
     merchant = store.get_context("merchant", merchant_id)
     if not merchant:
@@ -251,7 +281,7 @@ def _compose_single_tick_action(tid: str, trg: dict[str, Any], tick_now: Optiona
     composed = compose(
         category=category,
         merchant=merchant,
-        trigger=trg,
+        trigger=clean_trg,
         customer=customer,
     )
 
@@ -273,6 +303,7 @@ def _compose_single_tick_action(tid: str, trg: dict[str, Any], tick_now: Optiona
         "rationale": composed["rationale"],
     }
 
+    store.record_suppression(action["suppression_key"], ctx_sig, tid)
     store.register_outbound_conversation(
         conversation_id=conv_id,
         merchant_id=merchant_id,

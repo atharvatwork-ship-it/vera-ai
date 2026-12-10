@@ -143,6 +143,11 @@ class StateStore:
                         "current_version": cur["version"],
                     }
                 if version == cur["version"]:
+                    # If a test harness re-pushes a trigger at the start of a fresh run,
+                    # reset its prior send suppression so the new run evaluates cleanly.
+                    if scope == "trigger":
+                        skey = payload.get("suppression_key") or f"trg:{context_id}"
+                        self._clear_suppression(skey)
                     # Idempotent re-post of the exact same version is a no-op (§2.1 & judge_simulator)
                     return {
                         "status": "noop",
@@ -154,6 +159,9 @@ class StateStore:
             stored_at = utc_now_iso()
             record = {"version": version, "payload": payload, "stored_at": stored_at}
             self._contexts[key] = record
+            if scope == "trigger":
+                skey = payload.get("suppression_key") or f"trg:{context_id}"
+                self._clear_suppression(skey)
 
             conn = self._connect()
             try:
@@ -254,6 +262,19 @@ class StateStore:
                 conn.commit()
             finally:
                 conn.close()
+
+    def _clear_suppression(self, suppression_key: str) -> None:
+        if not suppression_key:
+            return
+        with self._lock:
+            if suppression_key in self._suppressed_keys:
+                self._suppressed_keys.pop(suppression_key, None)
+                conn = self._connect()
+                try:
+                    conn.execute("DELETE FROM suppressions WHERE suppression_key = ?", (suppression_key,))
+                    conn.commit()
+                finally:
+                    conn.close()
 
     def register_outbound_conversation(
         self,

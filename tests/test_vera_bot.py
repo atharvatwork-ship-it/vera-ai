@@ -244,3 +244,35 @@ def test_python_module_contracts():
     rep = respond(state, "Yes send me the list please")
     assert rep["action"] == "send"
     assert state.turn_number == 3
+
+
+def test_suppression_dedup_adaptive_injection_and_400_validation(client: TestClient):
+    categories, merchants, _, triggers = _load_seeds()
+    client.post("/v1/context", json={"scope": "category", "context_id": "dentists", "version": 1, "payload": categories["dentists"]})
+    client.post("/v1/context", json={"scope": "merchant", "context_id": "m_001_drmeera_dentist_delhi", "version": 1, "payload": merchants["m_001_drmeera_dentist_delhi"]})
+    client.post("/v1/context", json={"scope": "trigger", "context_id": "trg_001_research_digest_dentists", "version": 1, "payload": triggers["trg_001_research_digest_dentists"]})
+
+    # Malformed request returns HTTP 400 (not 422)
+    r_bad = client.post("/v1/context", json={"scope": "merchant", "context_id": "m_x", "version": "not_an_int", "payload": {}})
+    assert r_bad.status_code == 400
+    assert r_bad.json()["accepted"] is False
+
+    # Tick 1 sends action
+    t1 = client.post("/v1/tick", json={"now": "2026-04-26T10:35:00Z", "available_triggers": ["trg_001_research_digest_dentists"]})
+    assert len(t1.json()["actions"]) == 1
+
+    # Tick 2 (5 min later, same context versions) suppresses duplicate spam -> returns []
+    t2 = client.post("/v1/tick", json={"now": "2026-04-26T10:40:00Z", "available_triggers": ["trg_001_research_digest_dentists"]})
+    assert t2.json()["actions"] == []
+
+    # Phase 3 Adaptive Injection: Merchant context bumped to version 2 -> recomposes cleanly!
+    updated_m = {**merchants["m_001_drmeera_dentist_delhi"], "performance": {**merchants["m_001_drmeera_dentist_delhi"]["performance"], "views": 3100}}
+    assert client.post("/v1/context", json={"scope": "merchant", "context_id": "m_001_drmeera_dentist_delhi", "version": 2, "payload": updated_m}).status_code == 200
+    t3 = client.post("/v1/tick", json={"now": "2026-04-26T10:45:00Z", "available_triggers": ["trg_001_research_digest_dentists"]})
+    assert len(t3.json()["actions"]) == 1
+
+    # Fresh simulator run re-pushes trigger -> clears suppression lock so repeat run works
+    client.post("/v1/context", json={"scope": "trigger", "context_id": "trg_001_research_digest_dentists", "version": 1, "payload": triggers["trg_001_research_digest_dentists"]})
+    t4 = client.post("/v1/tick", json={"now": "2026-04-26T10:50:00Z", "available_triggers": ["trg_001_research_digest_dentists"]})
+    assert len(t4.json()["actions"]) == 1
+
